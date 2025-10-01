@@ -1,0 +1,195 @@
+---
+output:
+  pdf_document: default
+---
+
+### Introduction to sliding averages
+
+Sliding averages, k-nearest neighbors regression, and kernel smoothing are
+covered in Shalizi's book: 
+http://www.stat.cmu.edu/~cshalizi/ADAfaEPoV/ADAfaEPoV.pdf
+
+```{r message=FALSE}
+library(tidyverse)
+library(ape) # For pcoa()
+library(FNN) # For knn.reg()
+```
+
+To practice smoothing, generate example data using a `sin()` function.
+
+```{r}
+set.seed(1)
+example_data <- tibble(x = seq(1, 2 * pi, length.out = 100)) %>%
+  mutate(y = sin(x) + rnorm(100, sd = 0.2))
+example_data %>%
+  ggplot() +
+  geom_point(aes(x = x, y = y))
+```
+
+Sliding average: group the y-values into sets of *k* consecutive data points
+and average manually. My solution using cumsum was adapted from StackOverflow.
+Note that the number of average values is *k* less than the original vector
+length.
+
+```{r}
+ave_cumsum <- function (y, k=10) {
+  cum_y <- cumsum(y)
+  ave_y <- (cum_y[(k+1):length(y)] - cum_y[1:(length(y) - k)]) / k
+  c(rep(NA, k / 2), ave_y, rep(NA, k / 2))
+}
+example_data %>%
+  mutate(y_ave = ave_cumsum(y, 10)) %>%
+  ggplot() +
+  geom_point(aes(x = x, y = y)) +
+  geom_line(aes(x = x, y = y_ave))
+```
+
+K-nearest neighbors regression: for any value of x, find the *k* nearest data
+points and use their average value.  Use `FNN` library, as in the book.
+
+```{r}
+ave_knn <- function (x, y, k=10) {
+  knn.reg(train = x, test = matrix(x, byrow=T), y = y, k = k)$pred
+}
+example_data %>%
+  mutate(y_ave = ave_knn(x, y, 5)) %>%
+  ggplot() +
+  geom_point(aes(x = x, y = y)) +
+  geom_line(aes(x = x, y = y_ave))
+```
+
+Kernel smoothing: For any value of x, find all points within a box of specified
+width, and average these values.  The `ksmooth()` function is provided in base
+R.
+
+```{r}
+example_data %>%
+  mutate(y_ave = ksmooth(x, y, "box", 0.4)[["y"]]) %>%
+  ggplot() +
+  geom_point(aes(x = x, y = y)) +
+  geom_line(aes(x = x, y = y_ave))
+```
+
+Kernel smoothing: Instead of a box, use a smooth Gaussian function (a.k.a.
+normal distribution) to weight the data points for the average.
+
+```{r}
+example_data %>%
+  mutate(y_ave = ksmooth(x, y, "normal", bandwidth = 0.8)[["y"]]) %>%
+  ggplot() +
+  geom_point(aes(x = x, y = y)) +
+  geom_line(aes(x = x, y = y_ave))
+```
+
+You can play around with the bandwidth and values of *k* to see how they affect
+the outcome.
+
+### Sliding averages for PCoA plots
+
+Our goal is to re-create a figure from a study of the gut microbiome in Hazda
+hunter-gatherers (PMID 28839072):
+https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5891123/figure/F3/
+
+We will use data from a mouse gut microbiome paper (PMID 26701907) to
+accomplish our task. Let's load that data now.
+
+```{r}
+load("xue_example.RData")
+```
+
+We have samples from content and mucosa along the entire length of the mouse
+gut, plus feces. Compute the PCoA vectors from the UniFrac distance matrix and
+attach them to the sample data frame.
+
+```{r}
+pcoa_result <- pcoa(unweighted_unifrac_distances)
+pcoa_data <- cbind(sample_data, pcoa_result$vectors[sample_data$sample_id,1:2])
+pcoa_data %>%
+  ggplot() + 
+  geom_point(aes(x = Axis.1, y = Axis.2, color = site, shape = material)) + 
+  theme_bw() +
+  scale_color_brewer(palette = "Spectral")
+```
+
+Our taxonomic data contains relative abundances for the top 5 taxa in the data
+set. Here, we plot the relative abundances for the first 2 axes. We must pivot
+our table of PCoA data so the positions of each sample along axis 1 and axis 2
+appear in two separate rows, rather than side-by-side in a single row. 
+
+```{r}
+pcoa_taxonomic_data <- pcoa_data %>%
+  pivot_longer(
+    cols = c("Axis.1", "Axis.2"),
+    names_to = "axis", values_to = "position") %>%
+  inner_join(taxonomic_data, by = "sample_id", relationship = "many-to-many")
+
+pcoa_taxonomic_data %>%
+  ggplot() +
+  geom_point(aes(x = position, y = proportion)) +
+  facet_grid(assignment ~ axis, scales = "free_y") +
+  theme(strip.text.y = element_text(angle = 0))
+```
+
+Here is an example showing the points and moving average for one taxon.
+
+```{r}
+pcoa_taxonomic_data %>%
+  filter(axis %in% "Axis.1") %>%
+  filter(assignment %in% "Firmicutes - Lachnospiraceae") %>%
+  mutate(proportion_ave = ave_knn(position, proportion, 30)) %>%
+  ggplot() +
+  geom_point(aes(x = position, y = proportion)) +
+  geom_line(aes(x = position, y = proportion_ave))
+```
+
+Now, let's apply the moving average across all taxa and adjust the plot to
+replicate the publication figure.
+
+```{r}
+pcoa_taxonomic_data %>%
+  filter(axis %in% "Axis.1") %>%
+  group_by(assignment) %>%
+  mutate(proportion_ave = ave_knn(position, proportion, 30)) %>%
+  ungroup() %>%
+  ggplot(aes(x = position)) +
+  geom_line(aes(y = proportion_ave), color = "#1c61ce") +
+  geom_ribbon(
+    aes(ymax = proportion_ave, ymin = 0), alpha = 0.3, fill = "#1c61ce") +
+  facet_grid(assignment ~ ., scales = "free_y") +
+  labs(y = "Average proportion", x = "Position on PCoA axis 1") +
+  theme_classic() +
+  theme(
+    strip.text.y = element_text(angle = 0), 
+    strip.background = element_blank(),
+    axis.text.y = element_blank(), 
+    axis.ticks.y = element_blank(),
+    axis.line.y = element_blank())
+ggsave("movingave_axis1_top5.pdf", width = 6, height = 2.5, useDingbats = F)
+```
+
+## Appendix: PCoA Bi-plots
+
+To place our taxa on the PCoA plot, we compute the weighted average position
+of each taxon on each axis. To plot, we pivot our results to place the axis 1
+and axis 2 positions in the same row.
+
+```{r}
+pcoa_taxon_positions <- pcoa_taxonomic_data %>%
+  group_by(assignment, axis) %>%
+  summarise(
+    position = weighted.mean(position, proportion),
+    .groups = "drop") %>%
+  pivot_wider(names_from = axis, values_from = position)
+```
+
+```{r}
+library(ggrepel)
+pcoa_data %>%
+  ggplot(aes(x = Axis.1, y = Axis.2)) + 
+  geom_point(aes(color = site, shape = material)) + 
+  geom_point(data = pcoa_taxon_positions) +
+  geom_text_repel(aes(label = assignment), data = pcoa_taxon_positions) +
+  theme_bw() +
+  scale_color_brewer(palette = "Spectral")
+```
+
